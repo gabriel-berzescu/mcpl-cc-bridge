@@ -35,7 +35,7 @@ const MCPL_CAPS = {
   pushEvents: true,
   inferenceRequest: true,
   inferenceLifecycle: true,
-  channels: { register: true, incoming: true, publish: true },
+  channels: { register: true, lifecycle: true, incoming: true, publish: true },
   contextHooks: { beforeInference: { observe: true, inject: { beforeUser: true, system: true } } },
   featureSets: {
     toy: {
@@ -45,6 +45,7 @@ const MCPL_CAPS = {
         'inferenceRequest',
         'inferenceLifecycle',
         'channels.register',
+        'channels.lifecycle',
         'channels.incoming',
         'channels.publish',
         'contextHooks.beforeInference.observe',
@@ -54,6 +55,19 @@ const MCPL_CAPS = {
   },
 }
 
+// "Build" baked in at spawn, the way a compiled server's code is: read once at
+// startup from $TOY_BUILD_FILE, never again. Only a respawn sees a new value —
+// which is what the bridge's hot reload has to deliver.
+const BUILD = (() => {
+  const f = process.env.TOY_BUILD_FILE
+  if (!f) return null
+  try {
+    return require('fs').readFileSync(f, 'utf8').trim() as string
+  } catch {
+    return 'none'
+  }
+})()
+
 let policyReady = false
 let demoStarted = false
 
@@ -62,7 +76,7 @@ async function startDemo() {
   demoStarted = true
   try {
     const reg = (await request('channels/register', {
-      channels: [{ id: 'toy:lobby', type: 'chat', label: 'Toy Lobby', direction: 'bidirectional' }],
+      channels: [{ id: 'toy:lobby', type: 'chat', label: 'Toy Lobby', direction: 'bidirectional', address: { channelId: 'raw-lobby' } }],
     })) as { results?: Array<{ id: string; accepted: boolean }> }
     log(`register: ${JSON.stringify(reg?.results)}`)
     if (!reg?.results?.some(r => r.id === 'toy:lobby' && r.accepted)) return
@@ -91,6 +105,59 @@ async function startDemo() {
         tags: ['toy:heartbeat'],
       }).then(r => log(`push result: ${JSON.stringify(r)}`))
     }, 900)
+
+    // Wake-gate exercise: a bot replying to the agent (held under wake="chat",
+    // a plain wake under the default), then a from-human mention carrying a
+    // chat-shaped origin (wakes; folds the held reply in), then a second bot
+    // reply left held for the UserPromptSubmit hook to flush.
+    const botReply = (messageId: string, text: string) => ({
+      channelId: 'toy:lobby',
+      messageId,
+      author: { id: 'b1', name: 'otherbot' },
+      timestamp: new Date().toISOString(),
+      content: [{ type: 'text', text }],
+      tags: ['chat:reply', 'chat:from-bot'],
+    })
+    setTimeout(() => {
+      void request('channels/incoming', { messages: [botReply('toy-m2', 'bot echo')] }).then(r => log(`incoming(bot) result: ${JSON.stringify(r)}`))
+    }, 1100)
+    setTimeout(() => {
+      void request('push/event', {
+        featureSet: 'toy',
+        eventId: 'evt-2',
+        timestamp: new Date().toISOString(),
+        origin: { source: 'toy', mcplChannelId: 'toy:lobby', channelId: 'raw-lobby', messageId: 'toy-m3', authorId: 'u2', authorName: 'toyhuman' },
+        payload: { content: [{ type: 'text', text: 'toy human mention' }] },
+        tags: ['chat:mention', 'chat:from-human'],
+      }).then(r => log(`push(mention) result: ${JSON.stringify(r)}`))
+    }, 1700)
+    // A push naming the channel only by its NATIVE id (what discord-mcpl's
+    // sweep/edit/delete/reaction pushes look like): must map via address.
+    setTimeout(() => {
+      void request('push/event', {
+        featureSet: 'toy',
+        eventId: 'evt-3',
+        timestamp: new Date().toISOString(),
+        origin: { source: 'toy', channelId: 'raw-lobby', messageId: 'toy-m5', authorId: 'u2', authorName: 'toyhuman' },
+        payload: { content: [{ type: 'text', text: 'toy native-id mention' }] },
+        tags: ['chat:mention', 'chat:from-human'],
+      }).then(r => log(`push(native) result: ${JSON.stringify(r)}`))
+    }, 1900)
+    // A DM naming no channel (the author is the only routing fact): admitted
+    // through dmAllowlist by author id even in whitelist mode.
+    setTimeout(() => {
+      void request('push/event', {
+        featureSet: 'toy',
+        eventId: 'evt-dm',
+        timestamp: new Date().toISOString(),
+        origin: { source: 'toy', messageId: 'toy-m6', authorId: 'u2', authorName: 'toyhuman' },
+        payload: { content: [{ type: 'text', text: 'toy dm from toyhuman' }] },
+        tags: ['chat:dm', 'chat:from-human'],
+      }).then(r => log(`push(dm) result: ${JSON.stringify(r)}`))
+    }, 2000)
+    setTimeout(() => {
+      void request('channels/incoming', { messages: [botReply('toy-m4', 'bot echo 2')] }).then(r => log(`incoming(bot2) result: ${JSON.stringify(r)}`))
+    }, 2100)
 
     if (process.env.TOY_INFERENCE === '1') {
       setTimeout(() => {
@@ -148,7 +215,12 @@ function handle(msg: Json) {
             name: 'ping',
             description: 'Replies pong (toy MCPL tool).',
             inputSchema: { type: 'object', properties: { echo: { type: 'string' } } },
+            // RFC-008 class plus an unrelated key; the bridge must pass both through.
+            _meta: { 'mcpl/class': ['control'], 'toy/extra': { nested: [1, 'two'] } },
           },
+          ...(BUILD !== null
+            ? [{ name: 'build', description: 'The build this process started with (toy).', inputSchema: { type: 'object', properties: {} } }]
+            : []),
         ],
       })
       return
@@ -157,6 +229,8 @@ function handle(msg: Json) {
       if (name === 'ping') {
         const echo = (params.arguments as Json | undefined)?.echo
         respond(id, { content: [{ type: 'text', text: `pong${echo ? ` ${echo}` : ''}` }] })
+      } else if (name === 'build' && BUILD !== null) {
+        respond(id, { content: [{ type: 'text', text: `build ${BUILD} pid ${process.pid}` }] })
       } else respondError(id, -32602, `unknown tool ${name}`)
       return
     }
@@ -171,6 +245,16 @@ function handle(msg: Json) {
           { namespace: 'toy', position: 'afterUser', content: 'TOY-UNGRANTED: this must not appear' },
         ],
       })
+      return
+    }
+    case 'channels/open': {
+      log(`open: ${params.channelId}`)
+      respond(id, { channel: { id: 'toy:lobby', type: 'chat', label: 'Toy Lobby', direction: 'bidirectional' } })
+      return
+    }
+    case 'channels/close': {
+      log(`close: ${params.channelId}`)
+      respond(id, { closed: true })
       return
     }
     case 'channels/publish': {
@@ -201,5 +285,24 @@ process.stdin.on('data', (d: Buffer) => {
     }
   }
 })
-process.stdin.on('end', () => process.exit(0))
+// Lifecycle witness for the bridge's respawn ordering: TOY_EVENTS_FILE gets a
+// line at start and at exit; TOY_LINGER_MS keeps a stopped server alive that
+// long after SIGTERM / stdin end (a slow shutdown holding its resources).
+const events = process.env.TOY_EVENTS_FILE
+const note = (what: string) => {
+  if (events) require('fs').appendFileSync(events, `${what} ${process.pid} ${Date.now()}\n`)
+}
+const linger = Number(process.env.TOY_LINGER_MS ?? 0)
+let exiting = false
+const stop = () => {
+  if (exiting) return
+  exiting = true
+  setTimeout(() => {
+    note('exit')
+    process.exit(0)
+  }, linger)
+}
+process.on('SIGTERM', stop)
+process.stdin.on('end', stop)
+note('start')
 log('toy MCPL server up')
